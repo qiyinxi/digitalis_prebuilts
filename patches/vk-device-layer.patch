@@ -1,0 +1,631 @@
+From fbaff767b5e013cd1ef4357637fc5d68b6c12dcf Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:53:40 +0100
+Subject: [PATCH] vulkan: keep loader device links through ARM64 layer calls
+
+---
+ android_api/digitalis_extra_proxy/Android.bp  |   3 +
+ android_api/libvulkan/Android.bp              |  18 ++-
+ .../libvulkan/device_layer_chain_test.cc      | 125 ++++++++++++++++
+ .../libvulkan/device_layer_cursor_test.cc     |  49 +++++++
+ android_api/libvulkan/device_layer_overlay.py |  82 +++++++++++
+ .../libvulkan/device_layer_overlay_test.py    |  70 +++++++++
+ .../digitalis_device_layer_conversion.inc     | 134 ++++++++++++++++++
+ .../digitalis_device_layer_cursor.inc         |  51 +++++++
+ 8 files changed, 530 insertions(+), 2 deletions(-)
+ create mode 100644 android_api/libvulkan/device_layer_chain_test.cc
+ create mode 100644 android_api/libvulkan/device_layer_cursor_test.cc
+ create mode 100644 android_api/libvulkan/device_layer_overlay.py
+ create mode 100644 android_api/libvulkan/device_layer_overlay_test.py
+ create mode 100644 android_api/libvulkan/digitalis_device_layer_conversion.inc
+ create mode 100644 android_api/libvulkan/digitalis_device_layer_cursor.inc
+
+diff --git a/android_api/digitalis_extra_proxy/Android.bp b/android_api/digitalis_extra_proxy/Android.bp
+index 3bb49813dc575cff33258ecdbf869e352a23d1f7..5f49a06b33e32276e02f9b00875a52d10643a660 100644
+--- a/android_api/digitalis_extra_proxy/Android.bp
++++ b/android_api/digitalis_extra_proxy/Android.bp
+@@ -105,8 +105,11 @@ cc_test_library {
+         "libberberis_runtime_primitives_headers",
+         "libberberis_digitalis_extra_proxy_headers",
+         "berberis_test_utils_headers",
++        "hwvulkan_headers",
++        "vulkan_headers",
+     ],
+     srcs: [
++        ":digitalis_vk_device_layer_tests",
+         "camera2ndk_shared_capture_callbacks_test.cc",
+         "digitalis_extra_proxy_no_crash_test.cc",
+         "named_trampoline_override.cc",
+diff --git a/android_api/libvulkan/Android.bp b/android_api/libvulkan/Android.bp
+index 863bd40c8abdbb246574ff0a4a5d20ff440daf5a..5d57ae4c95694d62778f276b1639a3d8efd31662 100644
+--- a/android_api/libvulkan/Android.bp
++++ b/android_api/libvulkan/Android.bp
+@@ -25,13 +25,26 @@ genrule {
+     cmd: "$(location gen_vulkan) --xml $(out) --input $(in) --guest_arch riscv64 --host_arch x86_64",
+ }
+ 
++// Scoped to the pinned ARM64 NBS generator. Other ABIs consume its original output.
++python_binary_host {
++    name: "digitalis_vk_device_layer_overlay",
++    main: "device_layer_overlay.py",
++    srcs: ["device_layer_overlay.py"],
++}
++
++filegroup {
++    name: "digitalis_vk_device_layer_tests",
++    srcs: ["device_layer_cursor_test.cc", "device_layer_chain_test.cc"],
++}
++
+ // region digitalis - arm64 vulkan gen headers and arch-conditional selection
+ genrule {
+     name: "libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64",
+     out: ["vulkan_xml-inl.h"],
+     srcs: [":vulkan_headers_registry"],
+-    tools: ["gen_vulkan"],
+-    cmd: "$(location gen_vulkan) --xml $(out) --input $(in) --guest_arch arm64 --host_arch x86_64",
++    tools: ["gen_vulkan", "digitalis_vk_device_layer_overlay"],
++    cmd: "$(location gen_vulkan) --xml $(genDir)/unmodified-vk.h --input $(in) --guest_arch arm64 --host_arch x86_64 && " +
++         "$(location digitalis_vk_device_layer_overlay) $(genDir)/unmodified-vk.h $(out)",
+ }
+ 
+ soong_config_module_type_import {
+@@ -75,6 +88,7 @@ cc_library_shared {
+         "-DVK_USE_PLATFORM_ANDROID_KHR",
+     ],
+     srcs: [":native_bridge_proxy_libvulkan_files"],
++    local_include_dirs: ["."],
+     header_libs: [
+         "hwvulkan_headers",
+         "libberberis_base_headers",
+diff --git a/android_api/libvulkan/device_layer_chain_test.cc b/android_api/libvulkan/device_layer_chain_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bd04e0f7e3e3c5158ac7cd476a161ab2fd44f57
+--- /dev/null
++++ b/android_api/libvulkan/device_layer_chain_test.cc
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: Apache-2.0
++// Exercise the real two conversion helpers, independent of CPU dispatch. Public
++// Android structs and layer cursors are real; GIPA registration and the ordinary
++// generated feature-tail converter are test doubles.
++#include <gtest/gtest.h>
++#include <vulkan/vk_layer_interface.h>
++#include <vulkan/vulkan.h>
++
++#include <bit>
++#include <cstdint>
++#include <memory>
++#include <new>
++#include <utility>
++
++namespace vk_chain_test {
++using HostCode = const void*;
++struct ProcessState {};
++struct GuestHolderBase { virtual ~GuestHolderBase() = default; };
++struct HostHolderBase { virtual ~HostHolderBase() = default; };
++template <class T> struct GuestType {
++  explicit GuestType(T v) : value(v) {}
++  T value;
++};
++uintptr_t ToGuestAddr(GuestType<const void*> p) { return reinterpret_cast<uintptr_t>(p.value); }
++template <class T> T* ToHostAddr(uintptr_t a) { return reinterpret_cast<T*>(a); }
++
++namespace {
++unsigned g_gipa = 0, g_gdpa = 0, g_cb = 0;
++void DoCustomTrampolineWithThunk_vkGetInstanceProcAddr(HostCode, ProcessState*) {}
++void DoCustomTrampolineWithThunk_vkGetDeviceProcAddr(HostCode, ProcessState*) {}
++void WrapHostFunctionImpl(HostCode, void (*fn)(HostCode, ProcessState*), const char*) {
++  if (fn == DoCustomTrampolineWithThunk_vkGetInstanceProcAddr) ++g_gipa;
++  if (fn == DoCustomTrampolineWithThunk_vkGetDeviceProcAddr) ++g_gdpa;
++}
++void WrapHostFunction(PFN_vkSetDeviceLoaderData, const char*) { ++g_cb; }
++}  // namespace
++
++static const void* ConvertOptionalStructures(GuestType<const void*>, std::unique_ptr<HostHolderBase>&, bool&);
++static GuestType<const void*> ConvertOptionalStructures(const void*, std::unique_ptr<GuestHolderBase>&, bool&);
++
++#include "digitalis_device_layer_cursor.inc"
++#include "digitalis_device_layer_conversion.inc"
++
++static GuestType<const void*> ConvertOptionalStructures(const void* p, std::unique_ptr<GuestHolderBase>& h, bool& oom) {
++  GuestType<const void*> r(p);
++  if (p && static_cast<const VkBaseInStructure*>(p)->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO)
++    EXPECT_TRUE(DigitalisToGuest(static_cast<const DigitalisInfo*>(p), h, oom, &r));
++  return r;
++}
++static const void* ConvertOptionalStructures(GuestType<const void*> p, std::unique_ptr<HostHolderBase>& h, bool& oom) {
++  const void* r = p.value;
++  if (r && static_cast<const VkBaseInStructure*>(r)->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO)
++    EXPECT_TRUE(DigitalisToHost(static_cast<const DigitalisInfo*>(r), h, oom, &r));
++  return r;
++}
++
++namespace {
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL TestI(VkInstance, const char*) { return nullptr; }
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL TestD(VkDevice, const char*) { return nullptr; }
++VKAPI_ATTR VkResult VKAPI_CALL TestData(VkDevice, void*) { return VK_SUCCESS; }
++
++TEST(DigitalisVkDeviceLayers, RealLinksAndDataCallbackRoundTripWithFeatureTail) {
++  DigitalisLink first{}, second{};
++  first.pNext = &second;
++  first.pfnNextGetInstanceProcAddr = TestI;
++  second.pfnNextGetDeviceProcAddr = TestD;
++  VkPhysicalDeviceFeatures2 features{};
++  features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
++  features.features.robustBufferAccess = VK_TRUE;
++  DigitalisInfo data{}, link{};
++  data.sType = link.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO;
++  data.function = VK_LAYER_FUNCTION_DATA_CALLBACK;
++  data.u.pfnSetDeviceLoaderData = TestData;
++  data.pNext = &link;
++  link.function = VK_LAYER_FUNCTION_LINK;
++  link.u.pLayerInfo = &first;
++  link.pNext = &features;
++  VkDeviceCreateInfo ci{};
++  ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
++  ci.pNext = &data;
++  bool oom = false;
++  g_gipa = g_gdpa = g_cb = 0;
++  {
++    DigitalisDeviceScope scope(&ci);
++    ASSERT_TRUE(scope.ok());
++    std::unique_ptr<GuestHolderBase> h;
++    auto* a = static_cast<const DigitalisInfo*>(ConvertOptionalStructures(ci.pNext, h, oom).value);
++    ASSERT_FALSE(oom);
++    ASSERT_NE(a, nullptr);
++    ASSERT_EQ(a->function, VK_LAYER_FUNCTION_DATA_CALLBACK);
++    ASSERT_EQ(a->u.pfnSetDeviceLoaderData, TestData);
++    auto* b = const_cast<DigitalisInfo*>(static_cast<const DigitalisInfo*>(a->pNext));
++    ASSERT_NE(b, nullptr);
++    ASSERT_EQ(b->function, VK_LAYER_FUNCTION_LINK);
++    EXPECT_EQ(b->pNext, &features);
++    ASSERT_NE(b->u.pLayerInfo, &first);
++    ASSERT_EQ(b->u.pLayerInfo->pfnNextGetInstanceProcAddr, TestI);
++    b->u.pLayerInfo = b->u.pLayerInfo->pNext;  // advance one guest layer
++    ASSERT_EQ(b->u.pLayerInfo->pfnNextGetDeviceProcAddr, TestD);
++    {
++      DigitalisDeviceReturn reverse;
++      std::unique_ptr<HostHolderBase> native;
++      auto* c = static_cast<const DigitalisInfo*>(ConvertOptionalStructures(GuestType<const void*>(a), native, oom));
++      ASSERT_NE(c, nullptr);
++      ASSERT_EQ(c->u.pfnSetDeviceLoaderData, TestData);
++      auto* d = const_cast<DigitalisInfo*>(static_cast<const DigitalisInfo*>(c->pNext));
++      ASSERT_NE(d, nullptr);
++      EXPECT_EQ(d->pNext, &features);
++      EXPECT_EQ(d->u.pLayerInfo, &second);
++      d->u.pLayerInfo = nullptr;  // subsequent native layer consumes last link
++    }
++    EXPECT_EQ(b->u.pLayerInfo, nullptr);
++  }
++  EXPECT_EQ(link.u.pLayerInfo, nullptr);
++  EXPECT_EQ(data.pNext, &link);
++  EXPECT_EQ(link.pNext, &features);
++  EXPECT_EQ(features.features.robustBufferAccess, VK_TRUE);
++  EXPECT_EQ(DigitalisDeviceScope::current, nullptr);
++  EXPECT_EQ(DigitalisDeviceScope::returning, nullptr);
++  EXPECT_EQ(g_gipa, 1u);
++  EXPECT_EQ(g_gdpa, 1u);
++  EXPECT_EQ(g_cb, 1u);
++}
++}  // namespace
++}  // namespace vk_chain_test
+diff --git a/android_api/libvulkan/device_layer_cursor_test.cc b/android_api/libvulkan/device_layer_cursor_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d370b3838333ac3afd461175db6d6261db3ab3c2
+--- /dev/null
++++ b/android_api/libvulkan/device_layer_cursor_test.cc
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: Apache-2.0
++#include <gtest/gtest.h>
++#include <vulkan/vk_layer_interface.h>
++#include <memory>
++#include <new>
++namespace berberis {
++#include "digitalis_device_layer_cursor.inc"
++namespace {
++using digitalis_vk_layer::DeviceLinks;
++using digitalis_vk_layer::Link;
++
++TEST(DigitalisVkDeviceLayers, TwoLayersAdvanceAndKeepLoaderOwnedDispatch) {
++  Link first{}, second{};
++  first.pNext = &second;
++  unsigned binds = 0;
++  DeviceLinks table;
++  ASSERT_TRUE(table.init(&first, [&](const Link&) { ++binds; }));
++  EXPECT_EQ(binds, 2u);
++  Link *a = nullptr, *b = nullptr, *native = nullptr;
++  ASSERT_TRUE(table.forGuest(&first, &a));
++  ASSERT_TRUE(table.forGuest(&second, &b));
++  EXPECT_NE(a, &first);
++  EXPECT_EQ(a->pNext, b);
++  ASSERT_TRUE(table.forHost(a->pNext, &native));
++  EXPECT_EQ(native, &second);
++  ASSERT_TRUE(table.forHost(b->pNext, &native));
++  EXPECT_EQ(native, nullptr);
++  // Incoming and outgoing views need not share the writable link objects.
++  a->pNext = nullptr;
++  EXPECT_EQ(first.pNext, &second);
++}
++TEST(DigitalisVkDeviceLayers, NoCallbacksFabricatedForEmptyOrDifferentCall) {
++  Link x{}, y{};
++  DeviceLinks a, b;
++  ASSERT_TRUE(a.init(&x, [](const Link&){}));
++  ASSERT_TRUE(b.init(&y, [](const Link&){}));
++  Link *sx = nullptr, *native = nullptr;
++  ASSERT_TRUE(a.forGuest(&x, &sx));
++  EXPECT_FALSE(b.forHost(sx, &native));
++  EXPECT_FALSE(a.forHost(&y, &native));
++  DeviceLinks empty;
++  bool called = false;
++  ASSERT_TRUE(empty.init(nullptr, [&](const Link&){ called = true; }));
++  EXPECT_FALSE(called);
++  EXPECT_TRUE(empty.forHost(nullptr, &native));
++  EXPECT_EQ(native, nullptr);
++}
++} // namespace
++} // namespace berberis
+diff --git a/android_api/libvulkan/device_layer_overlay.py b/android_api/libvulkan/device_layer_overlay.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..31a4c3336f7a2f05b12847cdc3cc81eb91b77932
+--- /dev/null
++++ b/android_api/libvulkan/device_layer_overlay.py
+@@ -0,0 +1,82 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: Apache-2.0
++"""Extend only ARM64 NBS's generated header; fail the build on generator drift.
++
++The generated pNext converters already own the lifetime and order of all other
++structures. Insert a narrowly-scoped case in each const-input direction instead
++of passing the rest of the chain (or any untyped callback) through unchanged.
++"""
++import argparse
++from pathlib import Path
++
++
++def unique(s, old, new):
++    if s.count(old) != 1:
++        raise ValueError(f"unrecognized pinned Vulkan generator output: {old[:85]!r}")
++    return s.replace(old, new)
++
++
++def edit_body(s, signature, edits):
++    # All selected top-level generator functions end in an unindented brace.
++    start = s.index(signature)
++    end = s.index("\n}\n", start) + len("\n}\n")
++    body = s[start:end]
++    for old, new in edits:
++        body = unique(body, old, new)
++    return s[:start] + body + s[end:]
++
++
++def overlay(s):
++    first = "bool AreAllOptionalStructuresCompatible(GuestType<const void*> head) {"
++    s = unique(s, first, '#include "digitalis_device_layer_cursor.inc"\n'
++                         '#include "digitalis_device_layer_conversion.inc"\n\n' + first)
++    prefix = "const void* ConvertOptionalStructures(GuestType<const void*> head, std::unique_ptr<HostHolderBase>& holder, bool& out_of_memory) {"
++    switch = "    switch (VkStructureType(ToHostAddr<GuestType<const VkBaseInStructure>>(ToGuestAddr(ptr))->sType)) {"
++    s = edit_body(s, prefix, [(switch, """    if (DigitalisDeviceScope::returning &&
++        DigitalisDeviceScope::returning == DigitalisDeviceScope::current &&
++        static_cast<uint32_t>(VkStructureType(ToHostAddr<GuestType<const VkBaseInStructure>>(ToGuestAddr(ptr))->sType)) ==
++            static_cast<uint32_t>(::VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO)) {
++      auto* src = static_cast<const ::VkLayerDeviceCreateInfo*>(ToHostAddr<void>(ToGuestAddr(ptr)));
++      const void* value = nullptr;
++      if (DigitalisToHost(src, holder, out_of_memory, &value)) return value;
++    }
++""" + switch)])
++    prefix = "GuestType<const void*> ConvertOptionalStructures(const void* head, std::unique_ptr<GuestHolderBase>& holder, bool& out_of_memory) {"
++    switch = "    switch (ptr->sType) {"
++    s = edit_body(s, prefix, [(switch, """    if (DigitalisDeviceScope::current &&
++        static_cast<uint32_t>(ptr->sType) == static_cast<uint32_t>(::VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO)) {
++      const auto* src = reinterpret_cast<const ::VkLayerDeviceCreateInfo*>(ptr);
++      GuestType<const void*> value(nullptr);
++      if (DigitalisToGuest(src, holder, out_of_memory, &value)) return value;
++    }
++""" + switch)])
++    oom = "[[maybe_unused]] bool out_of_memory;"
++    inbound = "void RunGuest_vkCreateDevice(GuestAddr pc, GuestArgumentBuffer* buf) {"
++    s = edit_body(s, inbound, [(oom, """bool out_of_memory = false;
++    DigitalisDeviceScope device_scope(reinterpret_cast<const ::VkDeviceCreateInfo*>(pCreateInfo_host));
++    if (!device_scope.ok()) {
++      auto&& [ret] = HostResultReference<PFN_vkCreateDevice>(buf);
++      ret = VkResult::BERBERIS_VK_ERROR_OUT_OF_HOST_MEMORY;
++      return;
++    }"""), ("    RunGuestCall(pc, buf);", """    if (out_of_memory) {
++      auto&& [ret] = HostResultReference<PFN_vkCreateDevice>(buf);
++      ret = VkResult::BERBERIS_VK_ERROR_OUT_OF_HOST_MEMORY;
++      return;
++    }
++    RunGuestCall(pc, buf);""")])
++    outbound = "void DoCustomTrampolineWithThunk_vkCreateDevice(HostCode callee, ProcessState* state) {"
++    s = edit_body(s, outbound, [(oom, "bool out_of_memory = false;\n  DigitalisDeviceReturn returning;"),
++        ("  ret = callee_function(", """  if (out_of_memory) {
++    ret = VkResult::BERBERIS_VK_ERROR_OUT_OF_HOST_MEMORY;
++    return;
++  }
++  ret = callee_function(""")])
++    return s
++
++
++if __name__ == "__main__":
++    ap = argparse.ArgumentParser()
++    ap.add_argument("input", type=Path)
++    ap.add_argument("output", type=Path)
++    ns = ap.parse_args()
++    ns.output.write_text(overlay(ns.input.read_text()), encoding="utf-8")
+diff --git a/android_api/libvulkan/device_layer_overlay_test.py b/android_api/libvulkan/device_layer_overlay_test.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d24d140225934efe303f18db8d993b8b4e17d530
+--- /dev/null
++++ b/android_api/libvulkan/device_layer_overlay_test.py
+@@ -0,0 +1,70 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: Apache-2.0
++"""Offline generator-contract tests using the checked-out NBS template, not an emulator.
++
++Usage: python3 device_layer_overlay_test.py <path/to/nbs/android_api/libvulkan/proxy/gen_vulkan.go>
++No native build, downloads, game or private layer required. The Soong build runs
++the same overlay against the *complete generated header*, not this focused fixture.
++"""
++import re
++import sys
++import unittest
++from pathlib import Path
++from device_layer_overlay import overlay
++
++SOURCE = Path(sys.argv.pop(1)).read_text(encoding="utf-8")
++def template(first, values):
++    a = SOURCE.index(first)
++    b = SOURCE.index(chr(96), a)
++    return re.sub(r"%\[(\d+)\]s", lambda m: values[int(m.group(1))-1], SOURCE[a:b])
++def header():
++    p = ["physicalDevice","pCreateInfo","pAllocator","pDevice"]
++    guest_args = "_guest, ".join(p)
++    host_args = "_host, ".join(p)
++    ext = "BERBERIS_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2"
++    cases = ["      case " + ext + ": return {};" for _ in range(4)]
++    walkers = template("bool AreAllOptionalStructuresCompatible(GuestType<const void*> head) {", [ext] + cases)
++    ob = template("void DoCustomTrampolineWithThunk_%[1]s(HostCode callee, ProcessState* state) {",
++                  ["vkCreateDevice", "", guest_args, host_args, "/* typed declarations */",
++                   "auto&& [ret] = GuestReturnReference<PFN_vkCreateDevice>(state);\n  ret = "])
++    ib = template("void RunGuest_%[1]s(GuestAddr pc, GuestArgumentBuffer* buf) {",
++                  ["vkCreateDevice",guest_args,host_args,"/* typed holders */"])
++    return walkers + ob + ib
++
++class DeviceOverlay(unittest.TestCase):
++    def setUp(self):
++        self.original = header()
++        self.result = overlay(self.original)
++    def test_only_const_walkers_modified(self):
++        for signature in ("void* ConvertOptionalStructures(GuestType<void*> head",
++                          "GuestType<void*> ConvertOptionalStructures(void* head"):
++            def body(s):
++                a = s.index(signature); return s[a:s.index("\n}\n",a)]
++            self.assertEqual(body(self.original),body(self.result))
++        self.assertEqual(self.result.count("default:\n        continue;"),4)
++        self.assertEqual(self.result.count("case BERBERIS_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2"),
++                         self.original.count("case BERBERIS_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2"))
++    def test_two_directions_and_gated_reverse(self):
++        self.assertEqual(self.result.count("if (DigitalisToGuest("),1)
++        self.assertEqual(self.result.count("if (DigitalisToHost("),1)
++        self.assertIn("returning == DigitalisDeviceScope::current", self.result)
++        self.assertIn("DigitalisDeviceReturn returning;",self.result)
++    def test_guest_runner_lifetime_and_oom_exit(self):
++        a = self.result[self.result.index("void RunGuest_vkCreateDevice"):]
++        self.assertLess(a.index("DigitalisDeviceScope device_scope"),a.index("GuestArgumentsReferences"))
++        self.assertLess(a.index("if (out_of_memory)"),a.index("RunGuestCall"))
++        self.assertIn("HostResultReference<PFN_vkCreateDevice>",a)
++    def test_template_drift_fails_closed(self):
++        with self.assertRaises(ValueError):
++            overlay(self.original.replace("  ret = callee_function(", "  auto ignored = callee_function("))
++    def test_duplicate_anchor_rejected(self):
++        k = "    RunGuestCall(pc, buf);"
++        with self.assertRaises(ValueError): overlay(self.original.replace(k,k+"\n"+k))
++    def test_arm_only(self):
++        bp=Path(__file__).with_name("Android.bp").read_text()
++        name="libberberis_android_api_libvulkan_vulkan_xml_headers_riscv64_to_x86_64"
++        rv=bp.split('name: "' + name + '"',1)[1].split("\n}",1)[0]
++        self.assertNotIn("overlay",rv)
++        self.assertEqual(bp.count("$(location digitalis_vk_device_layer_overlay)"),1)
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/android_api/libvulkan/digitalis_device_layer_conversion.inc b/android_api/libvulkan/digitalis_device_layer_conversion.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cacd899b275db7bef7ceb43a5149618077f5481
+--- /dev/null
++++ b/android_api/libvulkan/digitalis_device_layer_conversion.inc
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: Apache-2.0
++// The pinned generator includes this in namespace berberis before its pNext walkers.
++// ARM64 -> x86_64 only. All other nodes, nested queue infos, allocators, etc.
++// still use the existing generated conversions, with their original order/lifetimes.
++namespace {
++
++void DoCustomTrampolineWithThunk_vkGetInstanceProcAddr(HostCode, ProcessState*);
++void DoCustomTrampolineWithThunk_vkGetDeviceProcAddr(HostCode, ProcessState*);
++
++using DigitalisInfo = digitalis_vk_layer::Info;
++using DigitalisLink = digitalis_vk_layer::Link;
++
++struct DigitalisDeviceScope {
++  static inline thread_local DigitalisDeviceScope* current = nullptr;
++  static inline thread_local DigitalisDeviceScope* returning = nullptr;
++  DigitalisDeviceScope* previous = current;
++  const DigitalisInfo* link = nullptr;
++  const DigitalisInfo* callback = nullptr;
++  DigitalisInfo* guest_link_view = nullptr;
++  digitalis_vk_layer::DeviceLinks cursors;
++  bool ready = true;
++
++  explicit DigitalisDeviceScope(const ::VkDeviceCreateInfo* info) {
++    current = this;
++    if (!info) return;
++    for (auto* p = static_cast<const ::VkBaseInStructure*>(info->pNext); p; p = p->pNext) {
++      if (p->sType != ::VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) continue;
++      const auto* node = reinterpret_cast<const DigitalisInfo*>(p);
++      if (node->function == VK_LAYER_FUNCTION_LINK && !link) {
++        link = node;
++        ready = cursors.init(node->u.pLayerInfo, [](const DigitalisLink& l) {
++          if (l.pfnNextGetInstanceProcAddr) WrapHostFunctionImpl(std::bit_cast<HostCode>(l.pfnNextGetInstanceProcAddr),
++              DoCustomTrampolineWithThunk_vkGetInstanceProcAddr, "NextGetInstanceProcAddr");
++          if (l.pfnNextGetDeviceProcAddr) WrapHostFunctionImpl(std::bit_cast<HostCode>(l.pfnNextGetDeviceProcAddr),
++              DoCustomTrampolineWithThunk_vkGetDeviceProcAddr, "NextGetDeviceProcAddr");
++        });
++        if (!ready) return;
++      } else if (node->function == VK_LAYER_FUNCTION_DATA_CALLBACK && !callback) {
++        callback = node;
++        if (node->u.pfnSetDeviceLoaderData) WrapHostFunction(node->u.pfnSetDeviceLoaderData,
++                                                             "SetDeviceLoaderData");
++      }
++    }
++  }
++  ~DigitalisDeviceScope() { current = previous; }
++  bool ok() const { return ready; }
++};
++
++// Only the reverse vkCreateDevice trampoline may translate native loader nodes back.
++struct DigitalisDeviceReturn {
++  DigitalisDeviceScope* previous = DigitalisDeviceScope::returning;
++  DigitalisDeviceReturn() { DigitalisDeviceScope::returning = DigitalisDeviceScope::current; }
++  ~DigitalisDeviceReturn() { DigitalisDeviceScope::returning = previous; }
++};
++
++// Each holder owns the next part of the converted pNext chain. Only the loader's
++// defined mutable cursor is copied back. Never copy callback fields back.
++struct DigitalisGuestNode : GuestHolderBase {
++  std::unique_ptr<GuestHolderBase> tail;
++  DigitalisInfo data{};
++  DigitalisDeviceScope* scope = nullptr;
++  ~DigitalisGuestNode() override {
++    if (!scope) return;
++    DigitalisLink* cursor = nullptr;
++    if (scope->cursors.forHost(data.u.pLayerInfo, &cursor)) {
++      auto* owner = const_cast<DigitalisInfo*>(scope->link);
++      if (owner->u.pLayerInfo != cursor) owner->u.pLayerInfo = cursor;
++    }
++    scope->guest_link_view = nullptr;
++  }
++};
++
++struct DigitalisHostNode : HostHolderBase {
++  std::unique_ptr<HostHolderBase> tail;
++  DigitalisInfo data{};
++  DigitalisDeviceScope* scope = nullptr;
++  ~DigitalisHostNode() override {
++    if (!scope || !scope->guest_link_view) return;
++    DigitalisLink* cursor = nullptr;
++    if (scope->cursors.forGuest(data.u.pLayerInfo, &cursor)) {
++      scope->guest_link_view->u.pLayerInfo = cursor;
++    }
++  }
++};
++
++bool DigitalisToGuest(const DigitalisInfo* src, std::unique_ptr<GuestHolderBase>& holder,
++                     bool& oom, GuestType<const void*>* out) {
++  auto& scope = *DigitalisDeviceScope::current;
++  if (src != scope.link && src != scope.callback) return false;
++  DigitalisLink* cursor = nullptr;
++  if (src == scope.link && !scope.cursors.forGuest(src->u.pLayerInfo, &cursor)) return false;
++  auto* n = new (std::nothrow) DigitalisGuestNode();
++  if (!n) { oom = true; *out = GuestType<const void*>(nullptr); return true; }
++  n->tail = std::move(holder);
++  holder.reset(n);
++  n->data = *src;
++  if (src == scope.link) {
++    n->data.u.pLayerInfo = cursor;
++    n->scope = &scope;
++    scope.guest_link_view = &n->data;
++  }
++  n->data.pNext = ToHostAddr<void>(ToGuestAddr(ConvertOptionalStructures(src->pNext, n->tail, oom)));
++  *out = GuestType<const void*>(&n->data);
++  return true;
++}
++
++bool DigitalisToHost(const DigitalisInfo* src, std::unique_ptr<HostHolderBase>& holder,
++                    bool& oom, const void** out) {
++  auto& scope = *DigitalisDeviceScope::current;
++  const DigitalisInfo* owner = nullptr;
++  DigitalisLink* cursor = nullptr;
++  if (src->function == VK_LAYER_FUNCTION_LINK && scope.link &&
++      scope.cursors.forHost(src->u.pLayerInfo, &cursor)) {
++    owner = scope.link;
++  } else if (src->function == VK_LAYER_FUNCTION_DATA_CALLBACK && scope.callback &&
++             src->u.pfnSetDeviceLoaderData == scope.callback->u.pfnSetDeviceLoaderData) {
++    owner = scope.callback;
++  }
++  if (!owner) return false;  // no active native record or an unrelated guest pointer
++  auto* n = new (std::nothrow) DigitalisHostNode();
++  if (!n) { oom = true; *out = nullptr; return true; }
++  n->tail = std::move(holder);
++  holder.reset(n);
++  n->data = *owner;  // callable addresses come only from the native loader's input
++  if (owner == scope.link) {
++    n->data.u.pLayerInfo = cursor;
++    if (src == scope.guest_link_view) n->scope = &scope;
++  }
++  n->data.pNext = ConvertOptionalStructures(GuestType<const void*>(src->pNext), n->tail, oom);
++  *out = &n->data;
++  return true;
++}
++
++}  // namespace
+diff --git a/android_api/libvulkan/digitalis_device_layer_cursor.inc b/android_api/libvulkan/digitalis_device_layer_cursor.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..76ce23bd0cb49c976c962503a4bc3c71e864492e
+--- /dev/null
++++ b/android_api/libvulkan/digitalis_device_layer_cursor.inc
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: Apache-2.0
++// Included in the proxy's berberis namespace, with public Android loader types available.
++// All callback ownership originates at the native loader's RunGuest_vkCreateDevice entry.
++// Never make a guest-supplied address callable as host code.
++namespace digitalis_vk_layer {
++
++using Info = ::VkLayerDeviceCreateInfo;
++using Link = ::VkLayerDeviceLink;
++
++class DeviceLinks {
++ public:
++  // Snapshot before exposing the ABI-compatible, writable links. Never alter the
++  // native link array; a guest advances the cursor, not the native loader's vtable.
++  template<class Bind>
++  bool init(Link* first, Bind bind) {
++    if (count_ || links_) return false;
++    for (auto* p = first; p; p = p->pNext) ++count_;
++    if (!count_) return true;
++    links_.reset(new (std::nothrow) Entry[count_]);
++    if (!links_) return false;
++    size_t i = 0;
++    for (auto* p = first; p; p = p->pNext, ++i) {
++      auto& e = links_[i];
++      e.native = p;
++      e.guest = *p;
++      e.guest.pNext = i + 1 < count_ ? &links_[i + 1].guest : nullptr;
++      bind(*p);  // bind only pointers owned by the native loader, before delivery
++    }
++    return true;
++  }
++  bool forGuest(Link* native, Link** guest) const {
++    if (!native) { *guest = nullptr; return true; }
++    for (size_t i = 0; i < count_; ++i) {
++      if (links_[i].native == native) { *guest = &links_[i].guest; return true; }
++    }
++    return false;
++  }
++  bool forHost(Link* guest, Link** native) const {
++    if (!guest) { *native = nullptr; return true; }
++    for (size_t i = 0; i < count_; ++i) {
++      if (&links_[i].guest == guest) { *native = links_[i].native; return true; }
++    }
++    return false;
++  }
++ private:
++  struct Entry { Link guest{}; Link* native = nullptr; };
++  size_t count_ = 0;
++  std::unique_ptr<Entry[]> links_;
++};
++
++}  // namespace digitalis_vk_layer
+
+base-commit: 293807044be2ea9d714d6dd3a14dde50cddaf584
+-- 
+2.54.0.windows.1
+
